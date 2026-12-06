@@ -1,4 +1,5 @@
-"""FastAPI 应用：在 /docs 上即可启动、中止、放行与续跑 pytest 回归。"""
+"""FastAPI 应用：在 /docs 上即可启动、中止、放行与续跑 pytest 回归，
+并可用顺序依赖排查入口（/api/triage/order）定位可疑前置用例。"""
 from __future__ import annotations
 
 from typing import Any
@@ -8,10 +9,13 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 
 from .runner import Runner, RunnerError
+from .schemas import OrderTriageRequest, OrderTriageResponse, SampleCollectResponse
 from .store import RoundStore, utc_now
+from .triage import OrderTriage, OrderTriageInputError, collect_sample_node_ids
 
 store = RoundStore()
 runner = Runner(store)
+order_triage = OrderTriage()
 
 
 @asynccontextmanager
@@ -27,6 +31,20 @@ app = FastAPI(
         "CI 测试进程中途退出后，按原轮次续跑回归。"
         "用例仅在清理（teardown）结束后才写入最终结果，"
         "续跑只执行尚无最终结果的用例，报告保留历史通过/失败结果。"
+        "\n\n"
+        "## 顺序依赖排查\n\n"
+        "`POST /api/triage/order` 固定使用随仓库附带的样例套件"
+        "（`regression/order_samples`，可用 `GET /api/triage/samples` 查 node id），"
+        "填目标、1～6 个可疑前置用例的 node id 和整次排查时限即可：\n\n"
+        "1. 先用**新进程单跑目标**，未通过就不再配对；\n"
+        "2. 再按给定顺序逐个配对：同一新进程里**先跑前置、再跑目标**；\n"
+        "3. 配对进程正常结束、前置 passed、目标在清理后判为本体失败"
+        "（`failure_phase=call`）才返回这对用例作为复现步骤；找到一对即结束；\n"
+        "4. 时限用尽或提前结束时，回收本次启动的全部子进程；\n"
+        "5. 未复现时，只有每对都正常结束且两条用例按序通过才可排除这些前置，"
+        "否则返回 `insufficient_evidence`。\n\n"
+        "排查记录写在独立的 `DATA_DIR/triage/` 下，不创建测试轮次，"
+        "因此**不会写入任何原轮次报告**。"
     ),
     version="1.0.0",
     lifespan=lifespan,
@@ -91,6 +109,44 @@ def _snapshot(round_id: str) -> dict[str, Any]:
         "results": [results[nid] for nid in sorted(results)],
         "events": store.read_events(round_id),
     }
+
+
+@app.post(
+    "/api/triage/order",
+    response_model=OrderTriageResponse,
+    summary="顺序依赖排查：单跑目标后逐个配对可疑前置用例",
+)
+def triage_order(payload: OrderTriageRequest) -> dict[str, Any]:
+    """顺序依赖排查（同步执行，请求会阻塞到排查结束或总时限用尽）。
+
+    - 先单独跑目标；目标未单独通过则不再配对；
+    - 再按 candidate_node_ids 顺序逐个「前置 → 目标」配对试跑，每次全新进程；
+    - 配对进程正常结束、前置通过、目标清理后被判为本体失败（call 阶段）
+      才返回这对用例作为复现步骤，找到一对即结束；
+    - 总时限用尽或提前结束都会回收本次启动的全部子进程；
+    - 未复现时，只有每对都正常结束且两条用例按序通过才排除这些前置，
+      否则返回 `insufficient_evidence`。
+    """
+    try:
+        return order_triage.run(
+            target_node_id=payload.target_node_id,
+            candidate_node_ids=payload.candidate_node_ids,
+            timeout_seconds=payload.timeout_seconds,
+        )
+    except OrderTriageInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get(
+    "/api/triage/samples",
+    response_model=SampleCollectResponse,
+    summary="列出随仓库附带的顺序依赖样例 node id",
+)
+def triage_samples() -> dict[str, Any]:
+    try:
+        return collect_sample_node_ids()
+    except Exception as exc:  # 收集失败也返回结构化信息，便于 /docs 观察
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/rounds/start", status_code=201, summary="启动一轮新的回归测试")

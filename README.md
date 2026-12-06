@@ -12,12 +12,16 @@ app/                        # FastAPI 服务
 ├── config.py               # 环境变量配置（数据目录、回归目录、超时等）
 ├── store.py                # 轮次持久化：round.json / 结果分片 / 事件 / 标记
 ├── runner.py               # 子进程启动、监控(watchdog)、中止(SIGTERM→SIGKILL)、续跑
+├── triage.py               # 顺序依赖排查：单跑目标 + 逐个配对、总时限、子进程回收
+├── schemas.py              # 排查接口的请求/响应模型（/docs 可见）
 └── main.py                 # HTTP API + Swagger 文档
 regression/                 # 内置回归套件（在 pytest 子进程中实跑）
 ├── pytest_rerun_plugin.py  # 子进程侧插件：白名单过滤、teardown 后定稿、清理失败记失败
 ├── conftest.py             # 带耗时的会话级 fixture + 清理等待/清理失败 fixture
-├── pytest.ini
-└── tests/                  # 8 个内置用例（通过/失败/跳过/清理等待/清理失败）
+├── pytest.ini              # norecursedirs=order_samples，样例不参与默认回归
+├── tests/                  # 8 个内置用例（通过/失败/跳过/清理等待/清理失败）
+└── order_samples/          # 随仓库附带的顺序依赖样例套件（独立 pytest.ini）
+    └── tests/              # 目标 + 泄漏状态/无副作用/清理报错/变慢 四类前置
 tests/                      # 服务端到端自测（真实起 pytest 子进程）
 scripts/run_local.sh        # 本地起服务
 scripts/run_e2e.sh          # 跑端到端自测
@@ -52,6 +56,52 @@ curl http://localhost:8000/health
 
 另有 `GET /api/rounds`（轮次列表）、`GET /api/rounds/latest/status`、
 `GET /health`。所有冲突操作（运行中续跑、无进程时中止等）返回 `409`。
+
+## 顺序依赖排查（`/docs` 上的独立入口）
+
+CI 里“单跑能过、跟在别的用例后面却失败”时，用
+`POST /api/triage/order` 定位可疑前置用例。请求体：
+
+| 字段 | 说明 |
+| --- | --- |
+| `target_node_id` | 目标用例 node id |
+| `candidate_node_ids` | 1～6 个可疑前置用例 node id，按给定顺序逐个配对 |
+| `timeout_seconds` | 整次排查总时限（收集 + 单跑 + 全部配对） |
+
+固定使用随仓库附带的样例套件 `regression/order_samples`
+（`GET /api/triage/samples` 可列出 node id）。排查规则：
+
+1. 先用**全新 pytest 进程单跑目标**；目标未通过就不再配对（`target_did_not_pass_alone`）。
+2. 再按顺序逐个配对：**同一新进程**里先跑前置、再跑目标；每次都启用新进程，
+   不复用上一试跑的进程。
+3. 从插件事件核对**实跑顺序**；配对必须按序跑完、进程正常结束（exit 0/1），
+   前置 passed，目标在清理（teardown）后判为**本体失败**（`failure_phase=call`），
+   才把这对用例作为复现步骤。找到一对即结束（`stopped_early=true`）。
+4. 时限用尽或提前结束，都会回收本次启动的全部子进程（独立进程组，
+   SIGTERM→`RERUN_KILL_GRACE` 后 SIGKILL）；响应里回报
+   `processes_started`（含 1 个收集进程）、`trial_processes_started`、
+   `killed_processes`、`reaped_processes`、`live_children_at_end`。
+5. 未复现时，只有**每对都正常结束且两条用例按序通过**才返回
+   `excluded`（可排除这些前置）；否则 `insufficient_evidence`，
+   并分别列出已排除 / 证据不足 / 未试跑的候选。
+
+返回体包含 `verdict`、`summary`、`baseline_run`、`pair_runs`（每项的
+实跑顺序、各用例最终结果、exit code、是否被 kill）、`reproduction`
+（复现步骤）、以及全部子进程记录。排查记录写到独立的
+`DATA_DIR/triage/<triage_id>/triage.json`，**不创建测试轮次**，因此
+排查结果不会写入任何原轮次报告（可与正常轮次并发运行）。
+
+样例套件（`regression/order_samples`，被 `regression/pytest.ini` 的
+`norecursedirs` 排除在默认回归之外）：
+
+| 样例用例 | 行为 |
+| --- | --- |
+| `test_zzz_target.py::test_target_requires_clean_state` | 目标：单跑通过；前面有状态泄漏则本体失败 |
+| `test_aaa_polluter.py::test_leaks_process_state` | 前置：通过，但泄漏进程内状态 → 复现 |
+| `test_bbb_harmless.py::test_uses_state_but_cleans_up` | 前置：通过且清理回滚 → 可排除 |
+| `test_ccc_teardown_error.py::test_body_passes_teardown_fails` | 前置本体通过、清理报错 → 证据不足 |
+| `test_ddd_slow.py::test_slow_prerequisite` | 故意变慢，用于验证总时限与子进程回收 |
+
 
 ## 关键设计
 
@@ -111,7 +161,9 @@ scripts/run_e2e.sh
 
 包含 4 个真实子进程场景：完整轮次（清理等待/放行/清理失败定稿）、
 abort 后续跑（只补 pending、历史结果保留、累计进程数=2）、
-运行中续跑 409、服务重启孤儿轮次恢复后续跑。
+运行中续跑 409、服务重启孤儿轮次恢复后续跑；外加 `tests/test_4_order_triage.py`
+的顺序排查场景（复现即停、排除、目标未单跑通过、总时限回收子进程、
+参数校验、排查不写入原轮次）。
 
 ## 待补项 / 已知边界
 
@@ -120,3 +172,10 @@ abort 后续跑（只补 pending、历史结果保留、累计进程数=2）、
 - 报告目前为 JSON；如需 JUnit XML / HTML 可在插件侧追加 reporter。
 - 内置用例的耗时为 `sleep` 模拟；接真实项目时替换 `regression/` 即可，
   插件协议（`--round-dir/--process-seq/--only`）不变。
+- 排查接口固定使用内置样例套件，尚不支持指向任意项目目录（需扩展
+  `RERUN_ORDER_SAMPLES_DIR` 与收集校验）；排查为同步长请求，随用例耗时
+  可能阻塞单个 worker，生产化建议改为后台任务 + 轮询。
+- 单次试跑另有 `RERUN_ORDER_TRIAL_MAX`（默认 120s）硬上限，与总时限取小；
+  触发时 `partial_trial=true`，与“总时限用尽”区分。
+- pytest 退出码 0（全过）与 1（有失败）都视为正常结束；2/3/4/5 视为异常
+  （中断/内部错误/用法错误），该次试跑不作为排除依据。
